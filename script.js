@@ -81,6 +81,10 @@ const WORK_START = "09:00"; // not used directly but informative
 const WORK_END = "17:30"; // not used directly but informative
 const EXPECTED_WORK_MINUTES = 8.5 * 60; // 8 hours 30 minutes
 
+// Minimum attendance hours per month required for full month pay (incl. Sunday pay).
+// Below this threshold salary is paid purely on hours: (salary / hours divisor) × hours attended.
+const MIN_MONTH_HOURS_FOR_FULL_PAY = 160;
+
 // ========================================================
 // STATE MANAGEMENT
 // ========================================================
@@ -2153,6 +2157,7 @@ function calculateEmployeeSalary(emp, year, month, attendanceCard) {
     let totalMissedMinutes = 0;
     let totalSundays = 0;
     let sundayPenalties = 0;
+    let totalHoursAttended = 0; // sum of hours actually attended (drives the 160h rule)
 
     // Track week-by-week absences (group days Mon-Sun)
     const weekMap = {};
@@ -2166,6 +2171,11 @@ function calculateEmployeeSalary(emp, year, month, attendanceCard) {
         const dayRecord = attendance[dayKey];
         const dateStr = `${year}-${month}-${String(d).padStart(2, "0")}`;
         const isPastOrToday = dateStr <= getTodayString();
+
+        // Count hours attended for the 160-hour Sunday-pay eligibility rule
+        if (dayRecord && dayRecord.Status === "P" && dayRecord.hours !== undefined && !isNaN(Number(dayRecord.hours))) {
+            totalHoursAttended += Number(dayRecord.hours);
+        }
 
         const weekNum = Math.ceil((d + (new Date(Number(year), Number(month) - 1, 1).getDay() || 7) - 1) / 7);
         if (!weekMap[weekNum]) {
@@ -2203,16 +2213,38 @@ function calculateEmployeeSalary(emp, year, month, attendanceCard) {
     });
 
     const totalAbsentDays = actualAbsentDays + sundayPenalties;
-
-    // absent_salary_cut = daily wage x absent_days
-    const absentSalaryCut = Math.round(totalAbsentDays * dailyWage);
-
-    // hours salary cut = [salary / 208 (multiplier)] * late_hours * penalty (1.25)
     const totalMissedHours = (totalMissedMinutes / 60);
-    const hoursSalaryCut = Math.round(hourlyBaseRate * totalMissedHours * penaltyMultiplier);
 
-    // monthly_salary / Gross Earned = base salary - absent_salary_cut - hours salary cut
-    const grossEarned = Math.max(0, Math.round(baseSalary - absentSalaryCut - hoursSalaryCut));
+    // ── 160-hour Sunday-pay eligibility rule ──────────────────────
+    // Attended < 160 hours in the month → NOT eligible for full/monthly pay
+    // (no Sunday pay). Salary is paid purely on hours basis:
+    //     (base salary / hours divisor) × hours attended
+    const attendedHours = Math.round(totalHoursAttended * 10) / 10;
+    const eligibleForFullPay = attendedHours >= MIN_MONTH_HOURS_FOR_FULL_PAY;
+
+    let absentSalaryCut;
+    let hoursSalaryCut;
+    let grossEarned;
+    let salaryBasis;
+
+    if (!eligibleForFullPay) {
+        // Hours basis — no absent/Sunday/hours cuts, pay = rate × hours attended
+        absentSalaryCut = 0;
+        hoursSalaryCut = 0;
+        grossEarned = Math.max(0, Math.round(hourlyBaseRate * attendedHours));
+        salaryBasis = "hours";
+    } else {
+        // Full pay basis (existing rules)
+        // absent_salary_cut = daily wage x absent_days
+        absentSalaryCut = Math.round(totalAbsentDays * dailyWage);
+
+        // hours salary cut = [salary / 208 (multiplier)] * late_hours * penalty (1.25)
+        hoursSalaryCut = Math.round(hourlyBaseRate * totalMissedHours * penaltyMultiplier);
+
+        // monthly_salary / Gross Earned = base salary - absent_salary_cut - hours salary cut
+        grossEarned = Math.max(0, Math.round(baseSalary - absentSalaryCut - hoursSalaryCut));
+        salaryBasis = "monthly";
+    }
 
     // Loan & Advance Deductions
     const monthKey = `${year}-${month}`;
@@ -2263,6 +2295,10 @@ function calculateEmployeeSalary(emp, year, month, attendanceCard) {
         hoursDivisor,
         penaltyMultiplier,
         hourlyBaseRate,
+        attendedHours,
+        eligibleForFullPay,
+        salaryBasis, // "monthly" | "hours"
+        minHoursForFullPay: MIN_MONTH_HOURS_FOR_FULL_PAY,
         presentDays,
         actualAbsentDays,
         sundayPenalties,
@@ -2350,7 +2386,8 @@ async function loadMasterSalaryData() {
             const card = attendanceMap[`${emp.id}_${monthKey}`];
             const calc = calculateEmployeeSalary(emp, selectedYear, selectedMonth, card);
 
-            totalBase += calc.baseSalary;
+            // Hourly-basis rows display the earned amount in the salary column
+            totalBase += calc.salaryBasis === "hours" ? calc.grossEarned : calc.baseSalary;
             totalAttendanceCut += (calc.absentSalaryCut + calc.hoursSalaryCut);
             totalLoanAdvCut += (calc.advanceDeduction + calc.loanDeduction);
             totalNet += calc.netSalary;
@@ -2360,18 +2397,23 @@ async function loadMasterSalaryData() {
             const terminatedBadge = isTerminated(emp)
                 ? ` <span class="badge-terminated" title="Terminated on ${escapeHtml(emp.terminatedOn || "—")}">TERMINATED</span>`
                 : "";
+            const isHoursBasis = calc.salaryBasis === "hours";
+            if (isHoursBasis) tr.classList.add("row-hours-basis");
+            const hoursBasisBadge = isHoursBasis
+                ? ` <span class="badge-hourly" title="Attendance ${calc.attendedHours} hrs < ${calc.minHoursForFullPay} hrs — salary paid on hours basis: (salary/${calc.hoursDivisor}) × ${calc.attendedHours}">HOURLY · ${calc.attendedHours}h</span>`
+                : "";
             tr.innerHTML = `
                 <td>
-                    <strong>${escapeHtml(emp.name || emp.id)}${terminatedBadge}</strong>
+                    <strong>${escapeHtml(emp.name || emp.id)}${terminatedBadge}${hoursBasisBadge}</strong>
                     <div style="font-size: 0.75rem; color: var(--text-secondary);">${escapeHtml(emp.id)} &bull; ${escapeHtml(emp.jobTitle || "Staff")}</div>
                 </td>
                 <td>
                     <div style="display: flex; flex-direction: column; gap: 2px;">
                         <div style="display: flex; align-items: center; gap: 6px;">
-                            <strong>₹${calc.baseSalary.toLocaleString("en-IN")}</strong>
+                            <strong${isHoursBasis ? ' style="color: #d97706;"' : ""}>₹${(isHoursBasis ? calc.grossEarned : calc.baseSalary).toLocaleString("en-IN")}</strong>
                             <button class="btn-edit-salary-action" title="Edit Base Salary & Multipliers">✏️</button>
                         </div>
-                        <span class="badge-multiplier">${calc.hoursDivisor}h div &bull; ${calc.penaltyMultiplier}× pen</span>
+                        <span class="badge-multiplier">${isHoursBasis ? `${Math.round(calc.hourlyBaseRate)}/hr × ${calc.attendedHours}h` : `${calc.hoursDivisor}h div &bull; ${calc.penaltyMultiplier}× pen`}</span>
                     </div>
                 </td>
                 <td>
@@ -2852,9 +2894,14 @@ function renderSingleSlipHalfHTML(emp, year, month, calc, copyLabel) {
                 </div>
                 <div class="slip-emp-field">
                     <span class="slip-emp-label">Pay Period</span>
-                    <span class="slip-emp-val">${calc.activeDays} Days (${calc.presentDays} Present)${isTerminated(emp) ? ` — till ${escapeHtml(emp.terminatedOn || "")}` : ""}</span>
+                    <span class="slip-emp-val">${calc.activeDays} Days (${calc.presentDays} Present &bull; ${calc.attendedHours} Hrs)${isTerminated(emp) ? ` — till ${escapeHtml(emp.terminatedOn || "")}` : ""}</span>
                 </div>
             </div>
+
+            ${!calc.eligibleForFullPay ? `
+            <div class="slip-hours-basis-banner">
+                ⏱ HOURLY BASIS — Attendance ${calc.attendedHours} hrs is below ${calc.minHoursForFullPay} hrs, so salary is calculated on hours only.
+            </div>` : ""}
 
             <table class="slip-table">
                 <thead>
@@ -2865,6 +2912,23 @@ function renderSingleSlipHalfHTML(emp, year, month, calc, copyLabel) {
                     </tr>
                 </thead>
                 <tbody>
+                    ${calc.salaryBasis === "hours" ? `
+                    <tr>
+                        <td><strong>Salary on Hours Basis</strong><br><small style="color:#64748b;">(${calc.minHoursForFullPay} hrs not met &bull; no Sunday pay)</small></td>
+                        <td style="text-align: center; color: #64748b;">₹${Math.round(calc.hourlyBaseRate)}/hr &times; ${calc.attendedHours} hrs</td>
+                        <td style="text-align: right; font-weight: 700;">₹${calc.grossEarned.toLocaleString("en-IN")}</td>
+                    </tr>
+                    <tr>
+                        <td>Monthly Base Salary <small style="color:#94a3b8;">(not applicable)</small></td>
+                        <td style="text-align: center; color: #94a3b8;">Would be ₹${calc.baseSalary.toLocaleString("en-IN")}</td>
+                        <td style="text-align: right; color: #94a3b8; text-decoration: line-through;">₹${calc.baseSalary.toLocaleString("en-IN")}</td>
+                    </tr>
+                    <tr>
+                        <td>Absent / Sunday / Hours Cuts</td>
+                        <td style="text-align: center; color: #94a3b8;">Included in hourly rate</td>
+                        <td style="text-align: right; color: #94a3b8;">₹0</td>
+                    </tr>
+                    ` : `
                     <tr>
                         <td><strong>Monthly Base Salary</strong></td>
                         <td style="text-align: center; color: #64748b;">₹${Math.round(calc.dailyWage)}/day &bull; ₹${Math.round(calc.hourlyBaseRate)}/hr</td>
@@ -2883,9 +2947,10 @@ function renderSingleSlipHalfHTML(emp, year, month, calc, copyLabel) {
                         <td style="text-align: center; color: #d97706;">${calc.totalMissedHours} Hours late</td>
                         <td style="text-align: right; color: #d97706; font-weight: 600;">-₹${calc.hoursSalaryCut.toLocaleString("en-IN")}</td>
                     </tr>
+                    `}
                     <tr class="row-subtotal">
-                        <td><strong>Gross Payable (After Attendance Cuts)</strong></td>
-                        <td style="text-align: center;">—</td>
+                        <td><strong>${calc.salaryBasis === "hours" ? "Gross Payable (Hours Basis)" : "Gross Payable (After Attendance Cuts)"}</strong></td>
+                        <td style="text-align: center;">${calc.salaryBasis === "hours" ? `${calc.attendedHours} hrs` : "—"}</td>
                         <td style="text-align: right; font-weight: 800;">₹${calc.grossEarned.toLocaleString("en-IN")}</td>
                     </tr>
                     <tr>
@@ -2912,7 +2977,9 @@ function renderSingleSlipHalfHTML(emp, year, month, calc, copyLabel) {
             </div>
 
             <div class="slip-formula-note">
-                * Daily Wage = Salary / ${calc.daysInMonth}d = ₹${calc.dailyWage.toFixed(2)}/d. Hours Cut = (Salary / ${calc.hoursDivisor}h) × ${calc.totalMissedHours}h × ${calc.penaltyMultiplier} pen = ₹${calc.hoursSalaryCut}. Sunday cut applied if absent &ge;2 days in a week.
+                ${calc.salaryBasis === "hours"
+                    ? `* Salary Basis: HOURLY — attendance of ${calc.attendedHours} hrs is below the required ${calc.minHoursForFullPay} hrs for full monthly pay, so salary = (₹${calc.baseSalary.toLocaleString("en-IN")} / ${calc.hoursDivisor}h) × ${calc.attendedHours} hrs = ₹${calc.grossEarned.toLocaleString("en-IN")}. Sunday pay &amp; attendance cuts do not apply on the hourly basis.`
+                    : `* Daily Wage = Salary / ${calc.daysInMonth}d = ₹${calc.dailyWage.toFixed(2)}/d. Hours Cut = (Salary / ${calc.hoursDivisor}h) × ${calc.totalMissedHours}h × ${calc.penaltyMultiplier} pen = ₹${calc.hoursSalaryCut}. Sunday cut applied if absent &ge;2 days in a week. Full monthly pay (incl. Sunday pay) requires &ge;${calc.minHoursForFullPay} hrs attendance.`}
             </div>
 
             <div class="slip-signatures">
@@ -2989,15 +3056,20 @@ function renderCompactCardHTML(emp, calc) {
     const terminatedTag = isTerminated(emp)
         ? ` <span style="background: #dc2626; color: #fff; border-radius: 2px; padding: 0 3px; font-size: 7px; font-weight: bold;">TERMINATED</span>`
         : "";
-    return `
-        <div style="border: 1px solid #000; border-radius: 3px; padding: 4px 5px; background: #fff; color: #000; font-size: 8.5px; box-sizing: border-box; font-family: sans-serif; line-height: 1.25;">
-            <div style="font-weight: bold; font-size: 9.5px; border-bottom: 1px dashed #000; padding-bottom: 2px; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #000;">
-                ${escapeHtml(emp.name || emp.id)}${terminatedTag} <span style="font-weight: normal; font-size: 7.5px; color: #333;">(${escapeHtml(emp.id)})</span>
-            </div>
+    const hoursBasisTag = calc.salaryBasis === "hours"
+        ? ` <span style="background: #d97706; color: #fff; border-radius: 2px; padding: 0 3px; font-size: 7px; font-weight: bold;">HOURLY BASIS</span>`
+        : "";
+    const salaryRows = calc.salaryBasis === "hours"
+        ? `
             <div style="display: flex; justify-content: space-between; margin-bottom: 1px; color: #000;">
-                <span>Base: ₹${calc.baseSalary.toLocaleString("en-IN")}</span>
-                <span>Att: ${calc.presentDays}/${calc.activeDays}d</span>
+                <span>Pay: ${Math.round(calc.hourlyBaseRate)}/hr &times; ${calc.attendedHours}h</span>
+                <span><strong>₹${calc.grossEarned.toLocaleString("en-IN")}</strong></span>
             </div>
+            <div style="display: flex; justify-content: space-between; margin-bottom: 1px; color: #6b7280;">
+                <span>Abs/Hrs cuts (n/a):</span>
+                <span>₹0</span>
+            </div>`
+        : `
             <div style="display: flex; justify-content: space-between; margin-bottom: 1px; color: #000;">
                 <span>Abs Cut (${calc.totalAbsentDays}d):</span>
                 <span>-₹${calc.absentSalaryCut.toLocaleString("en-IN")}</span>
@@ -3005,7 +3077,17 @@ function renderCompactCardHTML(emp, calc) {
             <div style="display: flex; justify-content: space-between; margin-bottom: 1px; color: #000;">
                 <span>Hrs Cut (${calc.totalMissedHours}h):</span>
                 <span>-₹${calc.hoursSalaryCut.toLocaleString("en-IN")}</span>
+            </div>`;
+    return `
+        <div style="border: 1px solid #000; border-radius: 3px; padding: 4px 5px; background: #fff; color: #000; font-size: 8.5px; box-sizing: border-box; font-family: sans-serif; line-height: 1.25;">
+            <div style="font-weight: bold; font-size: 9.5px; border-bottom: 1px dashed #000; padding-bottom: 2px; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #000;">
+                ${escapeHtml(emp.name || emp.id)}${terminatedTag}${hoursBasisTag} <span style="font-weight: normal; font-size: 7.5px; color: #333;">(${escapeHtml(emp.id)})</span>
             </div>
+            <div style="display: flex; justify-content: space-between; margin-bottom: 1px; color: #000;">
+                <span>Base: ₹${calc.baseSalary.toLocaleString("en-IN")}</span>
+                <span>Att: ${calc.presentDays}/${calc.activeDays}d &bull; ${calc.attendedHours}h</span>
+            </div>
+            ${salaryRows}
             <div style="display: flex; justify-content: space-between; margin-bottom: 1px; color: #000;">
                 <span>Adv Cut:</span>
                 <span>-₹${calc.advanceDeduction.toLocaleString("en-IN")}</span>
@@ -3235,9 +3317,15 @@ async function loadViewAttendance() {
             wrap.innerHTML = '<p class="view-placeholder">No employees found.</p>';
             return;
         }
-        // Keep terminated employees only for months up to their termination month
+        // Terminated employees are kept in the backend (salary ledger / exports) but
+        // are only displayed here when viewing the current month AND their termination
+        // happened in that same current month. Older terminations are hidden entirely.
+        const currentMonthKey = getTodayString().slice(0, 7);
         const empList = [...employees]
-            .filter((emp) => !isTerminatedBeforeMonth(emp, monthKey))
+            .filter((emp) => {
+                if (!isTerminated(emp)) return true;
+                return getTerminationMonthKey(emp) === currentMonthKey && monthKey === currentMonthKey;
+            })
             .sort((a, b) => a.id.localeCompare(b.id, undefined, { numeric: true }));
 
         if (empList.length === 0) {

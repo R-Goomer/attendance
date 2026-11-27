@@ -58,6 +58,8 @@ exports.handler = async function (event, context) {
         if (empData.documents) {
             empData.documents.forEach(doc => {
                 const fields = doc.fields || {};
+                // Skip terminated employees — they must not be reported by the Siri API
+                if (fields.terminated?.booleanValue === true) return;
                 const empId = fields.employeeId?.stringValue || fields.id?.stringValue || doc.name.split('/').pop();
                 const name = fields.name?.stringValue || empId;
                 employees.push({ id: empId, name });

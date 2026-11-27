@@ -2786,6 +2786,44 @@ input, textarea {
     text-transform: uppercase;
 }
 
+/* Hourly-basis salary badge (< 160 attendance hours in month) */
+.badge-hourly {
+    display: inline-block;
+    font-size: 0.68rem;
+    background: #fef3c7;
+    color: #b45309;
+    border: 1px solid #fcd34d;
+    padding: 2px 6px;
+    border-radius: 10px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    margin-left: 6px;
+    vertical-align: middle;
+    text-transform: uppercase;
+    cursor: help;
+}
+
+.row-hours-basis {
+    background: #fffbeb;
+}
+
+.row-hours-basis td:first-child {
+    border-left: 3px solid #f59e0b;
+}
+
+/* Payslip banner shown when salary is calculated on hours basis */
+.slip-hours-basis-banner {
+    background: #fef3c7;
+    border: 1px solid #fcd34d;
+    color: #92400e;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 6px 10px;
+    border-radius: 6px;
+    margin: 6px 0;
+    text-align: center;
+}
+
 .row-terminated {
     opacity: 0.72;
     background: #fafafa;
